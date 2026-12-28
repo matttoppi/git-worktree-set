@@ -146,7 +146,9 @@ Ignored files do not block removal. This is the rule of `git worktree remove`:
 a file that Git ignores is a file that can be made again. If you edit an
 ignored file such as `.env.local` in a set, copy the edit before you remove
 the set. Keep results that you need later, such as test reports or
-measurements, outside the worktrees.
+measurements, outside the worktrees. `remove` and `--dry-run` list the ignored
+files and directories of each worktree in a set that passes the checks. A name
+that occurs more than once, such as `bin/`, is shown with a count.
 
 Then it runs `git worktree remove` without `--force`. It deletes the branch in
 two cases only:
@@ -172,7 +174,7 @@ git -C <root>/<repository> branch -D <name>
 
 ### `remove --merged [--dry-run]`
 
-`remove --merged` fetches each repository, then removes each set in which a
+`remove --merged` fetches each repository once, then removes each set in which a
 merge of every branch into the default branch changes nothing. The same
 refusals apply to each set. It keeps all other sets and prints one line for
 each of them.
@@ -180,8 +182,9 @@ each of them.
 A new set has no commits, so it counts as merged, as a new branch does for
 `git branch --merged`. For this reason `remove --merged` keeps a set that had
 activity in the last day. Activity is a change to the set directory (`new` or
-`add`), or a change to the index or the HEAD log of one of its worktrees (a
-commit, a checkout, or a Git command that found changed files). It is thus
+`add`), a change to the index of one of its worktrees, or a new entry in its
+HEAD log (a commit, a checkout, or a Git command that found changed files). The
+date of the log file does not count, because `git gc` rewrites it. It is thus
 safe to run on a schedule. `remove <name>` has no such limit.
 
 `remove --merged` also keeps a set in which a worktree has a detached HEAD, and

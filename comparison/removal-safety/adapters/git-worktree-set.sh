@@ -12,7 +12,8 @@ adapter_cleanup_merged() {
   touch -t 202001010000 "$set_directory"
   for worktree in "$set_directory"/*/; do
     git_directory=$(git -C "$worktree" rev-parse --absolute-git-dir)
-    touch -c -t 202001010000 "$git_directory/index" "$git_directory/logs/HEAD"
+    touch -c -t 202001010000 "$git_directory/index"
+    : >"$git_directory/logs/HEAD" # no entry is no activity
   done
   git worktree-set remove --merged
 }
