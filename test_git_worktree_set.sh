@@ -45,13 +45,16 @@ fails_with() {
 }
 
 # Make the set at $1 look idle for more than one day: the set directory, and the
-# index and HEAD log of each worktree in it.
+# index and HEAD log entries of each worktree in it. The HEAD log file gets a
+# new date, as after `git gc`.
 age_set() {
-  local worktree git_directory
+  local worktree git_directory entries
   touch -t 202001010000 "$1"
   for worktree in "$1"/*/; do
     git_directory=$(git -C "$worktree" rev-parse --absolute-git-dir 2>/dev/null) || continue
-    touch -c -t 202001010000 "$git_directory/index" "$git_directory/logs/HEAD"
+    touch -c -t 202001010000 "$git_directory/index"
+    entries=$(sed 's/> [0-9]* /> 1577836800 /' "$git_directory/logs/HEAD")
+    printf '%s\n' "$entries" >"$git_directory/logs/HEAD"
   done
 }
 
@@ -176,22 +179,34 @@ echo draft >"$root/.worktrees/cas-5/lambdas/notes.txt"
 worktree_set new cas-6 ui >/dev/null 2>&1
 (cd "$root/.worktrees/cas-6/ui" && echo open >>file.txt && git commit -qam "open work" && git push -q origin cas-6 2>/dev/null)
 worktree_set new cas-7 ui lambdas >/dev/null 2>&1
-(cd "$root/.worktrees/cas-7/ui" && echo finished >>file.txt && git commit -qam "finished work")
+(cd "$root/.worktrees/cas-7/ui" && mkdir one two "dir with space" && touch one/x two/x "dir with space/x" && git add one two "dir with space" && echo finished >>file.txt && git commit -qam "finished work")
 (cd "$root/ui" && git checkout -q --detach origin/main && git merge -q --squash cas-7 >/dev/null 2>&1 && git commit -qm "squash of cas-7" && git push -q origin HEAD:main && git checkout -q main)
 worktree_set new cas-8 lambdas >/dev/null 2>&1
 git -C "$root/ui" worktree add -q --detach "$root/.worktrees/plain" >/dev/null 2>&1
 for set in "$root"/.worktrees/cas-[1567] "$root/.worktrees/plain"; do age_set "$set"; done
 touch -t 202001010000 "$root/.worktrees/cas-8" # only the set directory: its worktree is still active
+worktree_set new cas-16 lambdas >/dev/null 2>&1
+git_directory=$(git -C "$root/.worktrees/cas-16/lambdas" rev-parse --absolute-git-dir)
+touch -t 202001010000 "$root/.worktrees/cas-16" "$git_directory/index" "$git_directory/logs/HEAD" # the log entry is new
+for directory in one two; do
+  mkdir "$root/.worktrees/cas-7/ui/$directory/node_modules" && touch "$root/.worktrees/cas-7/ui/$directory/node_modules/x.js"
+done
+mkdir -p "$root/.worktrees/cas-7/ui/dir with space/local-data" && touch "$root/.worktrees/cas-7/ui/dir with space/local-data/x"
 check "remove --merged --dry-run reports a set that it would remove" \
   sh -c "'$shell' '$tool' remove --merged --dry-run 2>&1 | grep -q 'cas-7: would be removed'"
 check "remove --merged --dry-run removes nothing" test -e "$root/.worktrees/cas-7/ui/file.txt"
-check "remove --merged succeeds" worktree_set remove --merged
+check "remove --merged --dry-run lists the ignored files of that set, including quoted paths and showUntrackedFiles=no" \
+  sh -c "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=status.showUntrackedFiles GIT_CONFIG_VALUE_0=no '$shell' '$tool' remove --merged --dry-run 2>&1 | grep -qxF 'ui: ignored files to delete: .env.local, \"dir with space/local-data/\", node_modules/ (2)'"
+check "remove --merged succeeds" sh -c "GIT_TRACE='$sandbox/trace' '$shell' '$tool' remove --merged"
+check "remove --merged fetches each of the 3 repositories once" \
+  test "$(grep -c 'built-in: git fetch --quiet origin' "$sandbox/trace")" = 3
 check "remove --merged keeps a merged set that has a file that is not committed" test -e "$root/.worktrees/cas-5/lambdas/notes.txt"
 check "remove --merged keeps a pushed set that is not merged" test -e "$root/.worktrees/cas-6/ui/file.txt"
-check "remove --merged removes a merged set after an earlier refusal" test ! -e "$root/.worktrees/cas-7"
+check "remove --merged removes a merged set after an earlier refusal, with a HEAD log file that git gc rewrote" test ! -e "$root/.worktrees/cas-7"
 check "remove --merged keeps a set with a commit on no remote" test -e "$root/.worktrees/cas-1/bridge/file.txt"
 check "remove --merged keeps a directory that is itself a worktree" test -e "$root/.worktrees/plain/file.txt"
 check "remove --merged keeps a set with Git activity in the last day" test -e "$root/.worktrees/cas-8/lambdas/file.txt"
+check "remove --merged keeps a set with a HEAD log entry in the last day" test -e "$root/.worktrees/cas-16/lambdas/file.txt"
 age_set "$root/.worktrees/cas-8"
 (cd "$(dirname "$tool")" && GIT_WORKTREE_SET_ROOT=$root "$shell" "./$(basename "$tool")" remove --merged >/dev/null 2>&1)
 check "remove --merged, run by a relative path, removes the same set after one idle day" test ! -e "$root/.worktrees/cas-8"

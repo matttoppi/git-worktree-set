@@ -5,6 +5,8 @@
 # the directory that holds the repositories. There is no state file: the
 # members of a set are the worktrees in its directory, and Git holds the rest.
 set -euo pipefail
+# `git status` must not lock or rewrite the index of a worktree that it reads.
+export GIT_OPTIONAL_LOCKS=0
 
 SET_DIRECTORY=.worktrees
 LOCK_REASON_PREFIX="git-worktree-set"
@@ -348,7 +350,7 @@ cmd_status() {
     fi
     while IFS= read -r worktree; do
       branch=$(git -C "$worktree" symbolic-ref --quiet --short HEAD) || branch="(detached)"
-      changed=$(git -C "$worktree" --no-optional-locks status --porcelain | wc -l | tr -d ' ')
+      changed=$(git -C "$worktree" status --porcelain | wc -l | tr -d ' ')
       unpushed=$(git -C "$worktree" rev-list --count HEAD --not --remotes)
       if $porcelain; then
         printf '%s\t%s\t%s\t%s\t%s\t%s\n' \
@@ -405,7 +407,7 @@ removal_blockers() {
     echo "not a usable worktree"
     return
   }
-  status=$(git -C "$worktree" --no-optional-locks status --porcelain) || {
+  status=$(git -C "$worktree" status --porcelain --untracked-files=normal) || {
     echo "git status failed"
     return
   }
@@ -437,6 +439,25 @@ set_extra_entries() {
   done
 }
 
+# One line from the ignored paths in `git status --porcelain --ignored`. A name
+# that occurs in more than one directory, such as bin/, becomes a count.
+ignored_summary() {
+  awk 'sub(/^!! /, "") {
+      clean = $0
+      gsub(/^"|"$/, "", clean)
+      match(clean, /[^\/]*\/?$/)
+      name = substr(clean, RSTART)
+      if (!count[name]++) names[++total] = name
+      path[name] = $0
+    }
+    END {
+      for (i = 1; i <= total; i++) {
+        name = names[i]
+        printf "%s%s", (i > 1 ? ", " : ""), (count[name] > 1 ? name " (" count[name] ")" : path[name])
+      }
+    }'
+}
+
 # True if a merge of branch $2 into branch $3, else into the default branch,
 # changes nothing. This finds a branch that was merged with a squash or a rebase.
 changes_are_in_base() {
@@ -444,6 +465,14 @@ changes_are_in_base() {
   if [ -z "$base" ]; then base=$(base_ref "$main" ""); fi
   merged=$(git -C "$main" merge-tree --write-tree "$base" "$branch" 2>/dev/null) || return 1
   [ "$merged" = "$(git -C "$main" rev-parse "$base^{tree}")" ]
+}
+
+# Fetches origin of the repository at $1, at most once in one run of the tool.
+# The variable is exported because `remove --merged` runs `remove` as a process.
+fetch_once() {
+  case ${GIT_WORKTREE_SET_FETCHED:-} in *"|$1|"*) return ;; esac
+  export GIT_WORKTREE_SET_FETCHED="${GIT_WORKTREE_SET_FETCHED:-}|$1|"
+  git -C "$1" fetch --quiet origin 2>/dev/null || true
 }
 
 # True if no branch of the set at $1 has changes outside the default branch.
@@ -454,21 +483,29 @@ set_is_merged() {
   while IFS= read -r worktree; do
     main=$(main_checkout "$worktree") || return 1
     branch=$(git -C "$worktree" symbolic-ref --quiet --short HEAD) || return 1
-    git -C "$main" fetch --quiet origin 2>/dev/null || true
+    fetch_once "$main"
     changes_are_in_base "$main" "$branch" || return 1
   done < <(set_worktrees "$1")
 }
 
 # True if the set at $1 had no activity for one day. `new` and `add` change the
-# set directory. Git changes the index or the HEAD log of a worktree when it
-# sees or records work there. A change to a file inside a worktree does not
-# change the set directory.
+# set directory. Git changes the index or adds to the HEAD log of a worktree
+# when it sees or records work there. The date of the log file is no evidence:
+# `git gc` rewrites the logs of all worktrees. A change to a file inside a
+# worktree does not change the set directory.
 set_is_idle() {
-  local worktree git_directory
+  local worktree git_directory entry_time
   [ -n "$(find "$1" -maxdepth 0 -mmin +1440)" ] || return 1
   while IFS= read -r worktree; do
     git_directory=$(git -C "$worktree" rev-parse --absolute-git-dir) || return 1
-    [ -z "$(find "$git_directory/index" "$git_directory/logs/HEAD" -mmin -1440 2>/dev/null)" ] || return 1
+    [ -z "$(find "$git_directory/index" -mmin -1440 2>/dev/null)" ] || return 1
+    # An entry is "<old> <new> <name> <email> <time> <zone><tab><message>".
+    entry_time=""
+    if [ -f "$git_directory/logs/HEAD" ]; then
+      entry_time=$(awk -F '\t' '{ n = split($1, field, " "); time = field[n - 1] } END { print time }' \
+        "$git_directory/logs/HEAD")
+    fi
+    [ "${entry_time:-0}" -le $(($(date +%s) - 86400)) ] || return 1
   done < <(set_worktrees "$1")
 }
 
@@ -542,7 +579,7 @@ cmd_remove() {
   fi
   [ ! -e "$directory/.git" ] || die "$directory is a single worktree, not a set; use git worktree remove"
 
-  local blocked=false worktree blockers entry
+  local blocked=false worktree blockers entry ignored
   while IFS= read -r worktree; do
     blockers=$(removal_blockers "$worktree")
     if [ -n "$blockers" ]; then
@@ -556,6 +593,10 @@ cmd_remove() {
     info "not part of a worktree: $entry"
   done < <(set_extra_entries unsafe "$directory")
   if $blocked; then die "nothing was removed; resolve the items above first"; fi
+  while IFS= read -r worktree; do
+    ignored=$(git -C "$worktree" status --porcelain --ignored --untracked-files=normal | ignored_summary)
+    if [ -n "$ignored" ]; then info "$(basename "$worktree"): ignored files to delete: $ignored"; fi
+  done < <(set_worktrees "$directory")
   if $dry_run; then
     info "$name: would be removed; nothing was changed"
     return
@@ -589,7 +630,7 @@ cmd_remove() {
     # Delete the branch only when no commit can be lost.
     commit=$(git -C "$main" rev-parse --short "$branch")
     if [ "$(git -C "$main" rev-list --count "$branch" --not --remotes)" != 0 ]; then
-      git -C "$main" fetch --quiet origin 2>/dev/null || true
+      fetch_once "$main"
     fi
     if [ "$(git -C "$main" rev-list --count "$branch" --not --remotes)" = 0 ]; then
       git -C "$main" branch --quiet -D "$branch"
@@ -642,7 +683,7 @@ landing_plan() {
     printf 'blocked\tno local branch %s\n' "$target"
     return
   fi
-  if ! status=$(git -C "$worktree" --no-optional-locks status --porcelain); then
+  if ! status=$(git -C "$worktree" status --porcelain); then
     printf 'blocked\tgit status failed\n'
     return
   fi
